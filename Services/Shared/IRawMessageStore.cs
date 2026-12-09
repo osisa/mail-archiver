@@ -40,10 +40,12 @@ namespace MailArchiver.Services.Shared
         string StorageType { get; }
 
         /// <summary>
-        /// Stores the capture for the given email and returns the row to attach to it, or null
-        /// when the capture is not to be stored (disabled, empty, too large).
+        /// Stores the capture for the given (already saved) email and returns the row to attach
+        /// to it, or null when the capture is not to be stored (disabled, empty, too large). The
+        /// filesystem backend names the file after the email, see
+        /// <see cref="TargetPathEvaluatorService"/>.
         /// </summary>
-        RawMessage? CreateRow(int emailId, RawMessageCapture? capture);
+        RawMessage? CreateRow(ArchivedEmail email, RawMessageCapture? capture);
 
         /// <summary>
         /// Persists bytes that a row refers to but that are not part of the row itself
@@ -69,16 +71,27 @@ namespace MailArchiver.Services.Shared
         Task<string?> VerifyAsync(int emailId);
 
         /// <summary>
-        /// Removes the stored bytes of emails whose rows are gone. Call this <b>after</b> the
-        /// email rows have been committed, never before: deleting the bytes first would lose the
-        /// original whenever the email deletion fails or rolls back, for example on a locked
-        /// record. This way a failure leaves an unreferenced file, which the orphan collector
-        /// reclaims, instead of an email whose original is silently missing.
+        /// Reads where the bytes of the given emails are kept outside the database. Call this
+        /// <b>before</b> deleting the emails: their metadata rows disappear with them through the
+        /// foreign key cascade, and a readable file name cannot be derived from the email id
+        /// afterwards. Pass the result to <see cref="DeleteAsync"/> once the deletion is
+        /// committed.
+        /// </summary>
+        Task<IReadOnlyList<RawMessageFileRef>> CollectFilesAsync(
+            IReadOnlyCollection<int> emailIds, CancellationToken cancellationToken = default);
+
+        /// <summary>
+        /// Removes the stored bytes of emails whose rows are gone, using the references
+        /// <see cref="CollectFilesAsync"/> returned. Call this <b>after</b> the email rows have
+        /// been committed, never before: deleting the bytes first would lose the original
+        /// whenever the email deletion fails or rolls back, for example on a locked record. This
+        /// way a failure leaves an unreferenced file, which the orphan collector reclaims,
+        /// instead of an email whose original is silently missing.
         /// <para>
         /// The metadata rows disappear with the email through the foreign key cascade; this
         /// method only has to deal with bytes kept outside the database.
         /// </para>
         /// </summary>
-        Task DeleteAsync(IReadOnlyCollection<int> emailIds, CancellationToken cancellationToken = default);
+        Task DeleteAsync(IReadOnlyCollection<RawMessageFileRef> files, CancellationToken cancellationToken = default);
     }
 }

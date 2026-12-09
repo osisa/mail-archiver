@@ -493,6 +493,8 @@ builder.Services.AddHostedService<MBoxImportService>(provider => provider.GetReq
 builder.Services.AddSingleton(provider => new MailArchiver.Services.Shared.RawMessagePathResolver(
     provider.GetRequiredService<IOptions<RawMessageOptions>>().Value.FileSystem,
     provider.GetRequiredService<IWebHostEnvironment>().ContentRootPath));
+// Decides the file name of an original (date-sender or id layout).
+builder.Services.AddSingleton<MailArchiver.Services.Shared.TargetPathEvaluatorService>();
 builder.Services.AddScoped<MailArchiver.Services.Shared.PostgresRawMessageStore>();
 builder.Services.AddScoped<MailArchiver.Services.Shared.FileSystemRawMessageStore>();
 builder.Services.AddScoped<MailArchiver.Services.Shared.IRawMessageStore,
@@ -716,6 +718,69 @@ if (cliArgs.Contains("--migrate-raw-storage"))
     catch (Exception ex)
     {
         migrateLogger.LogError(ex, "Raw message storage migration failed");
+        Console.WriteLine($"ERROR: {ex.Message}");
+        Environment.Exit(1);
+    }
+}
+
+// Move original message files of the id layout (ab/cd/{id}.eml.gz) to the date-sender layout
+// ({year}/{correspondent}/{timestamp}_{subject}.eml), then exit.
+// Usage: --relayout-raw-files [--batch 200] [--dry-run]
+if (cliArgs.Contains("--relayout-raw-files"))
+{
+    using var relayoutScope = app.Services.CreateScope();
+    var relayoutLogger = relayoutScope.ServiceProvider.GetRequiredService<ILogger<Program>>();
+
+    var batchIndex = Array.IndexOf(cliArgs, "--batch");
+    var relayoutBatch = batchIndex >= 0 && batchIndex + 1 < cliArgs.Length
+        && int.TryParse(cliArgs[batchIndex + 1], out var parsedRelayoutBatch) && parsedRelayoutBatch > 0
+            ? parsedRelayoutBatch
+            : 200;
+    var dryRun = cliArgs.Contains("--dry-run");
+
+    try
+    {
+        var migrator = relayoutScope.ServiceProvider.GetRequiredService<MailArchiver.Services.Shared.RawMessageStorageMigrator>();
+
+        var moved = 0;
+        var failed = 0;
+        var errors = new List<string>();
+        var afterEmailId = 0;
+
+        // Page by email id: moved rows drop out of the selection, failed and dry-run rows stay,
+        // so the cursor is what guarantees progress and one report per failure.
+        while (true)
+        {
+            var result = await migrator.RelayoutAsync(relayoutBatch, dryRun, afterEmailId);
+            moved += result.Moved;
+            failed += result.Failed;
+            errors.AddRange(result.Errors);
+
+            foreach (var move in result.Moves)
+            {
+                Console.WriteLine($"{(dryRun ? "would move" : "moved")} {move.EmailId}: {move.From} -> {move.To}");
+            }
+
+            if (result.LastEmailId == 0)
+            {
+                break;
+            }
+
+            afterEmailId = result.LastEmailId;
+        }
+
+        Console.WriteLine($"Done{(dryRun ? " (dry run, nothing changed)" : string.Empty)}: {moved} {(dryRun ? "to move" : "moved")}, {failed} failed.");
+        foreach (var error in errors)
+        {
+            Console.WriteLine($"  {error}");
+        }
+
+        // Failures and a refused run (layout is not date-sender) both report errors.
+        Environment.Exit(errors.Count > 0 ? 1 : 0);
+    }
+    catch (Exception ex)
+    {
+        relayoutLogger.LogError(ex, "Raw message relayout failed");
         Console.WriteLine($"ERROR: {ex.Message}");
         Environment.Exit(1);
     }

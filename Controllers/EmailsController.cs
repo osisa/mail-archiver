@@ -3085,10 +3085,11 @@ namespace MailArchiver.Controllers
             
             try
             {
+                var storedOriginal = await CollectStoredOriginalAsync(id);
                 _context.ArchivedEmails.Remove(email);
                 await _context.SaveChangesAsync();
 
-                await DeleteStoredOriginalAsync(id);
+                await DeleteStoredOriginalAsync(storedOriginal);
                 
                 _logger.LogInformation("Email with ID {EmailId} successfully deleted by admin", id);
                 
@@ -3228,11 +3229,12 @@ namespace MailArchiver.Controllers
                     
                     try
                     {
+                        var storedOriginal = await CollectStoredOriginalAsync(id);
                         _context.ArchivedEmails.Remove(email);
                         await _context.SaveChangesAsync();
                         deletedCount++;
 
-                        await DeleteStoredOriginalAsync(id);
+                        await DeleteStoredOriginalAsync(storedOriginal);
                         
                         _logger.LogInformation("Email with ID {EmailId} successfully deleted by admin", id);
                         
@@ -3577,22 +3579,35 @@ namespace MailArchiver.Controllers
         }
 
         /// <summary>
-        /// Removes the stored original of an email. Called <b>after</b> its row has been deleted:
-        /// the metadata row goes with the email through the cascade, but a filesystem-backed
-        /// original is a file outside the database that no cascade can reach. Deleting the bytes
-        /// first would lose the original if the email deletion failed.
+        /// Reads where the stored original of an email lives. Called <b>before</b> its row is
+        /// deleted: the metadata row goes with the email through the cascade, and a readable
+        /// file name cannot be derived from the id afterwards.
         /// </summary>
-        private async Task DeleteStoredOriginalAsync(int emailId)
+        private async Task<IReadOnlyList<RawMessageFileRef>> CollectStoredOriginalAsync(int emailId)
+        {
+            var rawMessageStore = HttpContext.RequestServices.GetService<IRawMessageStore>();
+            return rawMessageStore == null
+                ? Array.Empty<RawMessageFileRef>()
+                : await rawMessageStore.CollectFilesAsync(new[] { emailId });
+        }
+
+        /// <summary>
+        /// Removes the stored original of an email. Called <b>after</b> its row has been deleted:
+        /// a filesystem-backed original is a file outside the database that no cascade can
+        /// reach. Deleting the bytes first would lose the original if the email deletion failed.
+        /// </summary>
+        private async Task DeleteStoredOriginalAsync(IReadOnlyList<RawMessageFileRef> storedOriginal)
         {
         var rawMessageStore = HttpContext.RequestServices.GetService<IRawMessageStore>();
-        if (rawMessageStore == null)
+        if (rawMessageStore == null || storedOriginal.Count == 0)
         {
             return;
         }
 
+        var emailId = storedOriginal[0].EmailId;
         try
         {
-            await rawMessageStore.DeleteAsync(new[] { emailId });
+            await rawMessageStore.DeleteAsync(storedOriginal);
         }
         catch (Exception ex)
         {

@@ -42,7 +42,7 @@ public class RawMessageDeletionTests : IDisposable
         }
     }
 
-    private RawMessageOptions BuildOptions(string storage) => new()
+    private RawMessageOptions BuildOptions(string storage, string layout = RawMessageFileLayout.DateSender) => new()
     {
         Enabled = true,
         Storage = storage,
@@ -50,6 +50,7 @@ public class RawMessageDeletionTests : IDisposable
         FileSystem = new RawMessageFileSystemOptions
         {
             BasePath = _basePath,
+            Layout = layout,
             ShardDepth = 2,
             VerifyChecksumOnRead = true
         }
@@ -105,17 +106,49 @@ public class RawMessageDeletionTests : IDisposable
         var pg = new PostgresRawMessageStore(ctx, Options.Create(options));
 
         var writer = options.WritesToFileSystem ? (IRawMessageStore)fs : pg;
-        var row = writer.CreateRow(email.Id, capture);
+        var row = writer.CreateRow(email, capture);
         await writer.PersistAsync(row!, capture);
 
         email.RawMessage = row;
         await ctx.SaveChangesAsync();
 
-        return (email, resolver.GetAbsolutePath(email.Id));
+        return (email, resolver.GetAbsolutePath(row!.StoragePath ?? resolver.GetRelativePath(email.Id)));
+    }
+
+    private static FileSystemRawMessageStore Store(
+        MailArchiverDbContext ctx, RawMessageOptions options, RawMessagePathResolver resolver)
+        => new(ctx, Options.Create(options), resolver, NullLogger<FileSystemRawMessageStore>.Instance);
+
+    [Theory]
+    [InlineData(RawMessageFileLayout.DateSender)]
+    [InlineData(RawMessageFileLayout.Id)]
+    public async Task FileSystemBackend_DeletesTheFileAfterTheEmailRowIsGone(string layout)
+    {
+        await using var scope = await _fixture.CreateTransactionalContextAsync();
+        var ctx = scope.Context;
+        var options = BuildOptions(RawMessageStorage.FileSystem, layout);
+        var resolver = new RawMessagePathResolver(options.FileSystem, _basePath);
+
+        var (email, path) = await SeedAsync(ctx, options, resolver);
+        var emailId = email.Id;
+        Assert.True(File.Exists(path));
+
+        // The order every delete path uses: read the paths, delete the row, then the bytes.
+        var store = Store(ctx, options, resolver);
+        var files = await store.CollectFilesAsync(new[] { emailId });
+        ctx.ArchivedEmails.Remove(email);
+        await ctx.SaveChangesAsync();
+
+        await store.DeleteAsync(files);
+
+        Assert.False(File.Exists(path));
+        Assert.False(await ctx.RawMessages.AsNoTracking().AnyAsync(r => r.ArchivedEmailId == emailId));
+
+        await scope.RollbackAsync();
     }
 
     [Fact]
-    public async Task FileSystemBackend_DeletesTheFileAfterTheEmailRowIsGone()
+    public async Task FileSystemBackend_RemovesDirectoriesLeftEmptyButNotTheBasePath()
     {
         await using var scope = await _fixture.CreateTransactionalContextAsync();
         var ctx = scope.Context;
@@ -123,19 +156,26 @@ public class RawMessageDeletionTests : IDisposable
         var resolver = new RawMessagePathResolver(options.FileSystem, _basePath);
 
         var (email, path) = await SeedAsync(ctx, options, resolver);
-        var emailId = email.Id;
-        Assert.True(File.Exists(path));
+        var senderDir = Path.GetDirectoryName(path)!;
+        var accountDir = Path.GetDirectoryName(senderDir)!;
+        var yearDir = Path.GetDirectoryName(accountDir)!;
+        Assert.Equal("test@example.com", Path.GetFileName(accountDir));
 
-        // The order every delete path uses: row first, then the bytes.
+        // Sync clients such as OneDrive mark their folders read-only.
+        new DirectoryInfo(senderDir).Attributes |= FileAttributes.ReadOnly;
+        new DirectoryInfo(accountDir).Attributes |= FileAttributes.ReadOnly;
+        new DirectoryInfo(yearDir).Attributes |= FileAttributes.ReadOnly;
+
+        var store = Store(ctx, options, resolver);
+        var files = await store.CollectFilesAsync(new[] { email.Id });
         ctx.ArchivedEmails.Remove(email);
         await ctx.SaveChangesAsync();
+        await store.DeleteAsync(files);
 
-        var store = new FileSystemRawMessageStore(
-            ctx, Options.Create(options), resolver, NullLogger<FileSystemRawMessageStore>.Instance);
-        await store.DeleteAsync(new[] { emailId });
-
-        Assert.False(File.Exists(path));
-        Assert.False(await ctx.RawMessages.AsNoTracking().AnyAsync(r => r.ArchivedEmailId == emailId));
+        Assert.False(Directory.Exists(senderDir));
+        Assert.False(Directory.Exists(accountDir));
+        Assert.False(Directory.Exists(yearDir));
+        Assert.True(Directory.Exists(_basePath));
 
         await scope.RollbackAsync();
     }
@@ -152,9 +192,8 @@ public class RawMessageDeletionTests : IDisposable
         // because the deletion it attempted failed.
         var (email, path) = await SeedAsync(ctx, options, resolver);
 
-        var store = new FileSystemRawMessageStore(
-            ctx, Options.Create(options), resolver, NullLogger<FileSystemRawMessageStore>.Instance);
-        await store.DeleteAsync(new[] { email.Id });
+        var store = Store(ctx, options, resolver);
+        await store.DeleteAsync(await store.CollectFilesAsync(new[] { email.Id }));
 
         Assert.True(File.Exists(path));
         Assert.True(await store.ExistsAsync(email.Id));
@@ -162,12 +201,40 @@ public class RawMessageDeletionTests : IDisposable
         await scope.RollbackAsync();
     }
 
-    [Fact]
-    public async Task FileSystemBackend_IsIdempotentAfterTheRowIsGone()
+    [Theory]
+    [InlineData(RawMessageFileLayout.DateSender)]
+    [InlineData(RawMessageFileLayout.Id)]
+    public async Task FileSystemBackend_IsIdempotentAfterTheRowIsGone(string layout)
     {
         await using var scope = await _fixture.CreateTransactionalContextAsync();
         var ctx = scope.Context;
-        var options = BuildOptions(RawMessageStorage.FileSystem);
+        var options = BuildOptions(RawMessageStorage.FileSystem, layout);
+        var resolver = new RawMessagePathResolver(options.FileSystem, _basePath);
+
+        var (email, path) = await SeedAsync(ctx, options, resolver);
+        var emailId = email.Id;
+
+        var store = Store(ctx, options, resolver);
+        var files = await store.CollectFilesAsync(new[] { emailId });
+        ctx.ArchivedEmails.Remove(email);
+        await ctx.SaveChangesAsync();
+        Assert.True(File.Exists(path));
+
+        // Called twice: a retry after a crash must not fail.
+        await store.DeleteAsync(files);
+        await store.DeleteAsync(files);
+
+        Assert.False(File.Exists(path));
+
+        await scope.RollbackAsync();
+    }
+
+    [Fact]
+    public async Task IdLayout_FileWithoutRecordedPathIsFoundByTheDerivedPath()
+    {
+        await using var scope = await _fixture.CreateTransactionalContextAsync();
+        var ctx = scope.Context;
+        var options = BuildOptions(RawMessageStorage.FileSystem, RawMessageFileLayout.Id);
         var resolver = new RawMessagePathResolver(options.FileSystem, _basePath);
 
         var (email, path) = await SeedAsync(ctx, options, resolver);
@@ -175,14 +242,10 @@ public class RawMessageDeletionTests : IDisposable
 
         ctx.ArchivedEmails.Remove(email);
         await ctx.SaveChangesAsync();
-        Assert.True(File.Exists(path));
 
-        var store = new FileSystemRawMessageStore(
-            ctx, Options.Create(options), resolver, NullLogger<FileSystemRawMessageStore>.Instance);
-
-        // Called twice: a retry after a crash must still find the file by its derived path.
-        await store.DeleteAsync(new[] { emailId });
-        await store.DeleteAsync(new[] { emailId });
+        // The paths were not collected (a crash between the two steps): an entry without a
+        // path still finds the id-layout file.
+        await Store(ctx, options, resolver).DeleteAsync(new[] { new RawMessageFileRef(emailId, null) });
 
         Assert.False(File.Exists(path));
 
@@ -197,16 +260,18 @@ public class RawMessageDeletionTests : IDisposable
         var options = BuildOptions(RawMessageStorage.FileSystem);
         var resolver = new RawMessagePathResolver(options.FileSystem, _basePath);
 
+        // Same sender, date and subject: the second file gets the id suffix.
         var (first, firstPath) = await SeedAsync(ctx, options, resolver);
         var (second, secondPath) = await SeedAsync(ctx, options, resolver);
-        var ids = new[] { first.Id, second.Id };
+        Assert.NotEqual(firstPath, secondPath);
+        Assert.EndsWith("__" + second.Id + ".eml", secondPath);
 
+        var store = Store(ctx, options, resolver);
+        var files = await store.CollectFilesAsync(new[] { first.Id, second.Id });
         ctx.ArchivedEmails.RemoveRange(first, second);
         await ctx.SaveChangesAsync();
 
-        var store = new FileSystemRawMessageStore(
-            ctx, Options.Create(options), resolver, NullLogger<FileSystemRawMessageStore>.Instance);
-        await store.DeleteAsync(ids);
+        await store.DeleteAsync(files);
 
         Assert.False(File.Exists(firstPath));
         Assert.False(File.Exists(secondPath));
@@ -228,12 +293,12 @@ public class RawMessageDeletionTests : IDisposable
         // The file vanished (restored backup, manual cleanup); deleting must still succeed.
         File.Delete(path);
 
+        var store = Store(ctx, options, resolver);
+        var files = await store.CollectFilesAsync(new[] { emailId });
         ctx.ArchivedEmails.Remove(email);
         await ctx.SaveChangesAsync();
 
-        var store = new FileSystemRawMessageStore(
-            ctx, Options.Create(options), resolver, NullLogger<FileSystemRawMessageStore>.Instance);
-        await store.DeleteAsync(new[] { emailId });
+        await store.DeleteAsync(files);
 
         Assert.False(await ctx.RawMessages.AsNoTracking().AnyAsync(r => r.ArchivedEmailId == emailId));
 
@@ -241,7 +306,7 @@ public class RawMessageDeletionTests : IDisposable
     }
 
     [Fact]
-    public async Task PostgresBackend_DeleteAsyncDoesNothing()
+    public async Task PostgresBackend_CollectsNothingAndDeleteAsyncDoesNothing()
     {
         await using var scope = await _fixture.CreateTransactionalContextAsync();
         var ctx = scope.Context;
@@ -251,11 +316,13 @@ public class RawMessageDeletionTests : IDisposable
         var (email, _) = await SeedAsync(ctx, options, resolver);
         var emailId = email.Id;
 
+        var store = new PostgresRawMessageStore(ctx, Options.Create(options));
+        var files = await store.CollectFilesAsync(new[] { emailId });
+        Assert.Empty(files);
+
         ctx.ArchivedEmails.Remove(email);
         await ctx.SaveChangesAsync();
-
-        var store = new PostgresRawMessageStore(ctx, Options.Create(options));
-        await store.DeleteAsync(new[] { emailId });
+        await store.DeleteAsync(files);
 
         // The row went with the cascade; the store has nothing left to do.
         Assert.False(await ctx.RawMessages.AsNoTracking().AnyAsync(r => r.ArchivedEmailId == emailId));
@@ -270,25 +337,24 @@ public class RawMessageDeletionTests : IDisposable
         var ctx = scope.Context;
 
         // Rows written while the filesystem backend was configured, now the writer is Postgres.
-        // After the email is gone there is no storage type left to read, so the router must
-        // still remove the file.
+        // The router must still find and remove the file.
         var fsOptions = BuildOptions(RawMessageStorage.FileSystem);
         var resolver = new RawMessagePathResolver(fsOptions.FileSystem, _basePath);
         var (email, path) = await SeedAsync(ctx, fsOptions, resolver);
         var emailId = email.Id;
 
-        ctx.ArchivedEmails.Remove(email);
-        await ctx.SaveChangesAsync();
-        Assert.True(File.Exists(path));
-
         var pgOptions = BuildOptions(RawMessageStorage.Postgres);
         var router = new RawMessageStoreRouter(
             ctx, Options.Create(pgOptions),
             new PostgresRawMessageStore(ctx, Options.Create(pgOptions)),
-            new FileSystemRawMessageStore(
-                ctx, Options.Create(fsOptions), resolver, NullLogger<FileSystemRawMessageStore>.Instance));
+            Store(ctx, fsOptions, resolver));
 
-        await router.DeleteAsync(new[] { emailId });
+        var files = await router.CollectFilesAsync(new[] { emailId });
+        ctx.ArchivedEmails.Remove(email);
+        await ctx.SaveChangesAsync();
+        Assert.True(File.Exists(path));
+
+        await router.DeleteAsync(files);
 
         Assert.False(File.Exists(path));
 

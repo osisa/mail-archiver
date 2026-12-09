@@ -59,6 +59,21 @@ namespace MailArchiver.Models
         public string BasePath { get; set; } = "RawMessages";
 
         /// <summary>
+        /// How message files are named: <see cref="RawMessageFileLayout.DateSender"/> (default,
+        /// <c>{year}/{account}/{correspondent}/{yyyyMMddHHmmssffff}_{subject}.eml</c>, uncompressed) or
+        /// <see cref="RawMessageFileLayout.Id"/> (<c>ab/cd/{id}.eml.gz</c>, gzip). Only new
+        /// files follow the setting; existing files keep the path recorded on their row.
+        /// </summary>
+        public string Layout { get; set; } = RawMessageFileLayout.DateSender;
+
+        /// <summary>
+        /// Maximum number of subject characters in a file name of the date-sender layout.
+        /// Clamped to 20-150.
+        /// </summary>
+        public int MaxSubjectLength { get; set; } = 80;
+
+        /// <summary>
+        /// Only used by the id layout.
         /// Number of two-character directory levels the message id is spread over
         /// (0 = flat directory, 2 = <c>ab/cd/1234.eml.gz</c>). Keeps the per-directory file
         /// count low on large archives; 2 gives 10,000 directories.

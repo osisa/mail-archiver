@@ -241,8 +241,8 @@ public class RawMessageStorageTests
 
         public string StorageType => _inner.StorageType;
 
-        public RawMessage? CreateRow(int emailId, RawMessageCapture? capture)
-            => _inner.CreateRow(emailId, capture);
+        public RawMessage? CreateRow(ArchivedEmail email, RawMessageCapture? capture)
+            => _inner.CreateRow(email, capture);
 
         public Task PersistAsync(RawMessage row, RawMessageCapture? capture)
             => throw new IOException("simulated write failure");
@@ -253,7 +253,11 @@ public class RawMessageStorageTests
 
         public Task<string?> VerifyAsync(int emailId) => _inner.VerifyAsync(emailId);
 
-        public Task DeleteAsync(IReadOnlyCollection<int> emailIds, CancellationToken cancellationToken = default)
+        public Task<IReadOnlyList<RawMessageFileRef>> CollectFilesAsync(
+            IReadOnlyCollection<int> emailIds, CancellationToken cancellationToken = default)
+            => _inner.CollectFilesAsync(emailIds, cancellationToken);
+
+        public Task DeleteAsync(IReadOnlyCollection<RawMessageFileRef> files, CancellationToken cancellationToken = default)
             => Task.CompletedTask;
     }
 }

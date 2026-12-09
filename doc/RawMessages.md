@@ -102,8 +102,9 @@ up and restore.
 
 ### filesystem
 
-The message is written to `{BasePath}/{xx}/{yy}/{id}.eml.gz`, where `xx`/`yy` are derived
-from the email id. The database row keeps only the metadata.
+The message is written to a file under `BasePath`; the database row keeps only the
+metadata and the relative path. How the file is named depends on the
+[file layout](#file-layout).
 
 Choose this when the archive is large enough that originals would dominate the database
 size, or when you want to put the message files on cheaper or separate storage.
@@ -128,6 +129,60 @@ size, or when you want to put the message files on cheaper or separate storage.
     match `RawMessages:FileSystem:BasePath`, or set `RawMessages:FileSystem:BasePath` to
     the mount point you chose. If you move the mount, keep `BasePath` pointing at it: the
     stored `StoragePath` values are relative, so they keep resolving.
+
+### File layout
+
+`RawMessages:FileSystem:Layout` decides how a new file is named.
+
+**`date-sender` (default)** - readable names, plain `.eml` files that open directly in a
+mail client:
+
+```text
+{BasePath}/{yyyy}/{account}/{correspondent}/{yyyyMMddHHmmssffff}_{subject}.eml
+RawMessages/2026/archive@example.org/alice@example.com/202612090900000000_Re_ Offer_ Q1_2027_.eml
+```
+
+- **Year and timestamp** come from the sent date as the archive stores it (the display
+  time zone, `TimeZone:DisplayTimeZoneId`). The last four digits are ten-thousandths of a
+  second; a `Date` header has whole seconds only, so they are usually `0000`.
+- **Account** is the email address of the archive account the mail belongs to, so every
+  mailbox gets its own folder under each year (`_account-{id}` if the account has no
+  address).
+- **Correspondent** is the sender address in lower case. For outgoing mail it is the first
+  recipient (To, then Cc, then Bcc), so sent mail is filed by the person it went to.
+  Without an address the folder is `_unknown-sender` or `_unknown-recipient`.
+- **Subject** is cut to `MaxSubjectLength` characters (default 80); empty becomes
+  `no-subject`.
+- Sender and subject come from the message, so they are cleaned up: characters Windows
+  does not allow in names (`< > : " / \ | ? *`) and control characters become `_`, line
+  breaks and runs of spaces become one space, trailing dots are removed, and Windows device
+  names such as `CON` get a `_` prefix. The result never leaves `BasePath`.
+- **Collisions** - the same message archived from two folders, or two messages from one
+  sender in the same second with the same subject - never overwrite each other: the second
+  file gets the email id appended, `..._Re_ Offer__4711.eml`.
+
+**`id`** - the earlier layout, `{BasePath}/{xx}/{yy}/{id}.eml.gz`, gzip-compressed, where
+`xx`/`yy` are derived from the email id (`ShardDepth` levels).
+
+The layout only affects new files. Every row records its own path, so both kinds can live
+side by side and stay downloadable. To rename existing `id` files, run the relayout:
+
+```bash
+docker compose exec mailarchiver dotnet MailArchiver.dll --relayout-raw-files --dry-run
+docker compose exec mailarchiver dotnet MailArchiver.dll --relayout-raw-files
+```
+
+See the [CLI commands](CLI.md#renaming-stored-original-message-files) for details.
+
+!!! warning "File names show senders and subjects"
+    With the `date-sender` layout anyone who can list the folder sees who wrote to whom
+    and about what, without opening a file. Keep that in mind for synced folders (OneDrive
+    and similar), shared drives, search indexing and backups.
+
+!!! tip "Do not edit, rename or move the files"
+    The archive finds a file by the path recorded on its row and checks it against the
+    recorded checksum. A renamed or moved file counts as missing, an edited one fails the
+    checksum and is not served.
 
 ### Switching backends
 
@@ -234,18 +289,21 @@ comparison is the only way to notice that a file was changed outside the applica
   `X-Raw-Message-Reconstructed: true`.
 - **Filesystem means two backup units.** Database and message directory must be restored
   together, otherwise the rows survive without their content.
-- **`VerifyChecksumOnRead` costs CPU.** Every download of a large message is decompressed
-  and hashed. Leave it on unless you have measured a problem; it is the only protection
+- **`VerifyChecksumOnRead` costs CPU.** Every download of a large message is read
+  (and for `.eml.gz` decompressed) and hashed. Leave it on unless you have measured a problem; it is the only protection
   against silent alteration on disk.
 - **The stored original is not deduplicated.** An attachment that appears in many emails
   is stored once in the attachment store, but once per email inside the original.
 - **Deleting removes the original, too.** An email deleted by retention or by hand takes
-  its stored original with it, file and row. Nothing is retained that the archive no
-  longer lists.
+  its stored original with it, file and row. Folders left empty are removed as well.
+  Nothing is retained that the archive no longer lists.
+- **The orphan cleanup only touches its own files.** It considers `{id}.eml.gz` and
+  `{yyyyMMddHHmmssffff}_{subject}.eml` names and leaves every other file in the folder
+  alone.
 
 ## 🔗 See also
 
-- [CLI Commands](CLI.md#moving-stored-original-messages) - the storage migration in full
+- [CLI Commands](CLI.md#moving-stored-original-messages) - the storage migration and the relayout in full
 - [Setup and Parameters](Setup.md) - all configuration parameters
 - [REST API](API.md#download-original-message) - the `/raw` endpoint
 - [MCP Server](MCP.md#get_email_raw) - the `get_email_raw` tool

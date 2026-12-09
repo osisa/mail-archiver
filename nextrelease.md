@@ -1,3 +1,6 @@
+## ✨ New Features
+- **Readable file names for original messages** - With the filesystem backend, originals are now stored as plain `.eml` files named `{year}/{account}/{sender}/{yyyyMMddHHmmssffff}_{subject}.eml` (outgoing mail under the first recipient). `RawMessages:FileSystem:Layout=id` keeps the old `{id}.eml.gz` names; `--relayout-raw-files` renames existing files.
+
 ## ⚙️ Improvements
 - **Faster archive list on large archives** - The list no longer sorts the whole archive before showing a page when no search term is set, reads only the columns the list renders, and runs the result count in parallel with the page query. A new index speeds up the folder tree and folder dropdown per account.
 

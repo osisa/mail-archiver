@@ -53,17 +53,17 @@ namespace MailArchiver.Services.Shared
                 return new Result(0, 0, 0);
             }
 
-            // Files are checked against the database by email id, not by loading every row: an
+            // Files are checked against the database in batches, not by loading every row: an
             // archive with a million messages would otherwise hold a million paths in memory for
-            // a walk that only needs to answer "does this id still have an original?".
+            // a walk that only needs to answer "does a row still point at this file?".
             var cutoff = DateTime.UtcNow - grace;
             var scanned = 0;
             var removed = 0;
             var kept = 0;
 
-            // Ids of the candidates in the current batch, checked in one query.
+            // Candidates of the current batch, checked in one query each way.
             const int batchSize = 5000;
-            var pending = new List<(int EmailId, string Path)>(batchSize);
+            var pending = new List<(string RelativePath, int? LegacyEmailId, string Path)>(batchSize);
 
             async Task FlushAsync()
             {
@@ -72,17 +72,36 @@ namespace MailArchiver.Services.Shared
                     return;
                 }
 
-                var ids = pending.Select(p => p.EmailId).Distinct().ToList();
-                var alive = await _context.RawMessages
+                // A file is referenced when a filesystem row records exactly its path. A file of
+                // the id layout is also referenced by a row of its email that recorded no path,
+                // because reads derive that path from the id.
+                var relativePaths = pending.Select(p => p.RelativePath).Distinct().ToList();
+                var referencedPaths = (await _context.RawMessages
                     .AsNoTracking()
-                    .Where(r => r.StorageType == RawMessageStorage.FileSystem && ids.Contains(r.ArchivedEmailId))
-                    .Select(r => r.ArchivedEmailId)
-                    .ToListAsync(cancellationToken);
+                    .Where(r => r.StorageType == RawMessageStorage.FileSystem && relativePaths.Contains(r.StoragePath!))
+                    .Select(r => r.StoragePath!)
+                    .ToListAsync(cancellationToken)).ToHashSet(StringComparer.Ordinal);
 
-                var stillReferenced = new HashSet<int>(alive);
-                foreach (var (emailId, path) in pending)
+                var legacyIds = pending.Where(p => p.LegacyEmailId.HasValue).Select(p => p.LegacyEmailId!.Value).Distinct().ToList();
+                var referencedLegacyIds = legacyIds.Count == 0
+                    ? new HashSet<int>()
+                    : (await _context.RawMessages
+                        .AsNoTracking()
+                        .Where(r => r.StorageType == RawMessageStorage.FileSystem
+                            && legacyIds.Contains(r.ArchivedEmailId)
+                            && (r.StoragePath == null || r.StoragePath == ""))
+                        .Select(r => r.ArchivedEmailId)
+                        .ToListAsync(cancellationToken)).ToHashSet();
+
+                foreach (var (relativePath, legacyEmailId, path) in pending)
                 {
-                    if (stillReferenced.Contains(emailId))
+                    // A .tmp file past the grace period is an interrupted write, never the
+                    // stored original, even when the final file next to it is referenced.
+                    var isTemp = path.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase);
+                    var referenced = !isTemp
+                        && (referencedPaths.Contains(relativePath)
+                            || (legacyEmailId.HasValue && referencedLegacyIds.Contains(legacyEmailId.Value)));
+                    if (referenced)
                     {
                         kept++;
                         continue;
@@ -92,6 +111,7 @@ namespace MailArchiver.Services.Shared
                     {
                         File.Delete(path);
                         removed++;
+                        FileSystemRawMessageStore.RemoveEmptyParents(basePath, path);
                     }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                     {
@@ -115,14 +135,15 @@ namespace MailArchiver.Services.Shared
                     continue;
                 }
 
-                if (!TryReadEmailId(file, out var emailId))
+                if (!IsMessageFile(file, out var legacyEmailId))
                 {
                     // Not a file this feature wrote; leave it alone rather than guess.
                     kept++;
                     continue;
                 }
 
-                pending.Add((emailId, file));
+                var relative = Path.GetRelativePath(basePath, file).Replace(Path.DirectorySeparatorChar, '/');
+                pending.Add((relative, legacyEmailId, file));
                 if (pending.Count >= batchSize)
                 {
                     await FlushAsync();
@@ -142,25 +163,31 @@ namespace MailArchiver.Services.Shared
         }
 
         /// <summary>
-        /// Reads the email id out of a stored file name (<c>1234.eml.gz</c>). Matching on the id
-        /// rather than on the full path keeps the check correct after the shard depth changed.
+        /// Whether a file is one this feature wrote: <c>{id}.eml.gz</c> of the id layout (its
+        /// email id is returned) or <c>{yyyyMMddHHmmssffff}_{subject}.eml</c> of the date-sender
+        /// layout, each optionally with the <c>.tmp</c> suffix of a write in progress. Anything
+        /// else in the folder is never touched.
         /// </summary>
-        private static bool TryReadEmailId(string path, out int emailId)
+        private static bool IsMessageFile(string path, out int? legacyEmailId)
         {
-            emailId = 0;
+            legacyEmailId = null;
+            var name = StripTmp(Path.GetFileName(path));
 
-            var name = Path.GetFileName(path);
-            if (name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+            if (name.EndsWith(".eml.gz", StringComparison.OrdinalIgnoreCase))
             {
-                name = name[..^4];
-            }
+                if (int.TryParse(name[..^7], out var emailId))
+                {
+                    legacyEmailId = emailId;
+                    return true;
+                }
 
-            if (!name.EndsWith(".eml.gz", StringComparison.OrdinalIgnoreCase))
-            {
                 return false;
             }
 
-            return int.TryParse(name[..^7], out emailId);
+            return TargetPathEvaluatorService.IsDateSenderFileName(name);
         }
+
+        private static string StripTmp(string name)
+            => name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) ? name[..^4] : name;
     }
 }

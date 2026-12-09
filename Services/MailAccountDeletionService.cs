@@ -335,6 +335,12 @@ namespace MailArchiver.Services
 
                 var batchIds = batch.Select(e => e.Id).ToList();
 
+                // Read the original file paths while the rows still exist; see
+                // IRawMessageStore.CollectFilesAsync.
+                var rawFiles = rawMessageStore != null
+                    ? await rawMessageStore.CollectFilesAsync(batchIds, cancellationToken)
+                    : Array.Empty<RawMessageFileRef>();
+
                 context.ArchivedEmails.RemoveRange(batch);
                 await context.SaveChangesAsync(cancellationToken);
 
@@ -343,7 +349,7 @@ namespace MailArchiver.Services
                 {
                     try
                     {
-                        await rawMessageStore.DeleteAsync(batchIds, cancellationToken);
+                        await rawMessageStore.DeleteAsync(rawFiles, cancellationToken);
                     }
                     catch (Exception rawEx)
                     {

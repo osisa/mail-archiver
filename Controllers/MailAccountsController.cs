@@ -1456,6 +1456,13 @@ namespace MailArchiver.Controllers
 
             _context.EmailAttachments.RemoveRange(attachments);
 
+            // Read the original file paths while the rows still exist; see
+            // IRawMessageStore.CollectFilesAsync.
+            var rawMessageStore = HttpContext.RequestServices.GetService<IRawMessageStore>();
+            var rawFiles = rawMessageStore != null
+                ? await rawMessageStore.CollectFilesAsync(emailIds)
+                : Array.Empty<RawMessageFileRef>();
+
             // Then delete emails
             var emails = await _context.ArchivedEmails
                 .Where(e => e.MailAccountId == id)
@@ -1469,12 +1476,11 @@ namespace MailArchiver.Controllers
             await _context.SaveChangesAsync();
 
             // The original files go after the rows are gone; see IRawMessageStore.DeleteAsync.
-            var rawMessageStore = HttpContext.RequestServices.GetService<IRawMessageStore>();
             if (rawMessageStore != null)
             {
                 try
                 {
-                    await rawMessageStore.DeleteAsync(emailIds);
+                    await rawMessageStore.DeleteAsync(rawFiles);
                 }
                 catch (Exception rawEx)
                 {

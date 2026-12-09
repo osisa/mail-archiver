@@ -96,7 +96,7 @@ namespace MailArchiver.Services.Providers.Graph
 
                 // The id exists now, so a filesystem-backed original can be written and its
                 // metadata row added.
-                var storedRaw = _rawMessageStore.CreateRow(archivedEmail.Id, rawCapture);
+                var storedRaw = _rawMessageStore.CreateRow(archivedEmail, rawCapture);
                 if (storedRaw != null)
                 {
                     archivedEmail.RawMessage = storedRaw;

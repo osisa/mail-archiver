@@ -103,13 +103,14 @@ public class EmailDeletionJobRawMessageTests : IDisposable
         var capture = new RawMessageCapture(SampleMessage(subject), RawMessageSource.Imap);
         var store = new FileSystemRawMessageStore(
             ctx, Options.Create(options), resolver, NullLogger<FileSystemRawMessageStore>.Instance);
-        var row = store.CreateRow(email.Id, capture);
+        var row = store.CreateRow(email, capture);
         await store.PersistAsync(row!, capture);
 
         email.RawMessage = row;
         await ctx.SaveChangesAsync();
 
-        return (email, resolver.GetAbsolutePath(email.Id));
+        // Default (date-sender) layout: the path is the one recorded on the row.
+        return (email, resolver.GetAbsolutePath(row!.StoragePath!));
     }
 
     private static EmailDeletionService CreateService(

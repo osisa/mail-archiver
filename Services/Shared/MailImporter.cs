@@ -249,7 +249,7 @@ namespace MailArchiver.Services.Shared
                     context.ArchivedEmails.Add(archivedEmail);
                     await context.SaveChangesAsync();
 
-                    var storedRaw = _rawMessageStore.CreateRow(archivedEmail.Id, rawMessage);
+                    var storedRaw = _rawMessageStore.CreateRow(archivedEmail, rawMessage);
                     if (storedRaw != null)
                     {
                         archivedEmail.RawMessage = storedRaw;

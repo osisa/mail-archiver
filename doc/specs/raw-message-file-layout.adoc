@@ -1,0 +1,320 @@
+= Spec: Readable File Layout for Original Messages
+:toc: left
+:toclevels: 3
+:sectnums:
+:icons: font
+:revdate: 2026-12-09
+
+[cols="1,3"]
+|===
+| Status | Implemented
+| Scope | `RawMessages:Storage = filesystem` (original message files)
+| Code | `Services/Shared/TargetPathEvaluatorService.cs` (path evaluation),
+`Services/Shared/FileSystemRawMessageStore.cs`, `Services/Shared/RawMessageOrphanCollector.cs`,
+`Services/Shared/RawMessageStorageMigrator.cs`
+| User docs | link:../RawMessages.md#file-layout[Original Message Storage - File layout],
+link:../CLI.md#renaming-stored-original-message-files[CLI - relayout]
+|===
+
+== Goal
+
+The filesystem backend used to name each original message file after the email id:
+
+----
+{BasePath}/01/00/1.eml.gz
+----
+
+That path tells a person nothing. The new layout names each file after the year, the
+correspondent, the sent date and time, then the subject, and stores it as a plain `.eml`
+file. A person can browse the archive folder (for example a OneDrive folder) and open a
+message without the application:
+
+----
+{BasePath}/{YYYY}/{account}/{correspondent}/{YYYYMMDDHHMMSSffff}_{subject}.eml
+----
+
+The database stays the authority. Every file still has its `RawMessages` row with
+checksum, size, source and the relative path, so nothing can change a file without the
+archive noticing.
+
+== Decisions
+
+[cols="1,3",options="header"]
+|===
+| Question | Decision
+
+| Compression
+| Plain `.eml`, not gzip. Files of the `id` layout stay `.eml.gz`; the extension tells the
+store which kind a file is.
+
+| Default layout
+| `date-sender` is the default, for new and existing installations. Existing files keep their
+recorded path and stay readable; only new files use the new names.
+
+| Year folder
+| The year alone, e.g. `2026` (no `date=` prefix).
+
+| Account folder
+| One folder per archive account below the year, named after the account's email address.
+
+| Outgoing mail
+| Filed under the first recipient (To, then Cc, then Bcc), not under the account owner.
+
+| Where the path is evaluated
+| `TargetPathEvaluatorService`, which takes a mail (`ArchivedEmail`) and returns its relative
+path.
+|===
+
+== Path pattern
+
+=== Segments
+
+[cols="1,2,3",options="header"]
+|===
+| Segment | Source | Format
+
+| `{BasePath}`
+| `RawMessages:FileSystem:BasePath`
+| Configured root, unchanged. Relative paths resolve against the content root.
+
+| `{YYYY}`
+| `ArchivedEmail.SentDate`
+| Four-digit year, e.g. `2026`.
+
+| `{account}`
+| `MailAccount.EmailAddress` of the mail's account (`ArchivedEmail.MailAccountId`)
+| Lower case, sanitized (<<sanitizing>>), at most 100 characters / 200 UTF-8 bytes.
+No address: `_account-{MailAccountId}`. The store reads the address from the change
+tracker or the database; it never attaches the account to the mail.
+
+| `{correspondent}`
+| Incoming: `ArchivedEmail.From`. Outgoing (`IsOutgoing`): first address of `To`, then
+`Cc`, then `Bcc`.
+| Lower case, sanitized (<<sanitizing>>), at most 100 characters / 200 UTF-8 bytes.
+No address: `_unknown-sender` (incoming) or `_unknown-recipient` (outgoing).
+
+| `{YYYYMMDDHHMMSSffff}`
+| `ArchivedEmail.SentDate`
+| 18 digits: year (4), month (2), day (2), hour (2, 24 h), minute (2), second (2),
+ten-thousandths of a second (4). .NET format string `yyyyMMddHHmmssffff`.
+
+| `_{subject}`
+| `ArchivedEmail.Subject`
+| Underscore, then the sanitized subject (<<sanitizing>>), at most `MaxSubjectLength`
+characters (default 80) and twice that in UTF-8 bytes. Empty: `no-subject`.
+
+| `.eml`
+| fixed
+| Uncompressed message, byte-identical to the capture.
+|===
+
+=== Example
+
+An email in the archive account `archive@example.org`, sent on 9 December 2026 at
+09:00:00 (stored sent date), from `Alice@Example.com`, with the subject
+`Re: Offer: Q1/2027?`:
+
+----
+C:\l2\OneDrive\mails\2026\archive@example.org\alice@example.com\202612090900000000_Re_ Offer_ Q1_2027_.eml
+----
+
+`RawMessages.StoragePath` holds the relative path with forward slashes:
+
+----
+2026/archive@example.org/alice@example.com/202612090900000000_Re_ Offer_ Q1_2027_.eml
+----
+
+=== Sent date
+
+* The value is `ArchivedEmail.SentDate` exactly as stored. The archive stores it in the
+  display time zone (`TimeZone:DisplayTimeZoneId`, default `Etc/UCT`), so the file name
+  shows the same wall-clock time as the UI.
+* `{YYYY}` and the timestamp come from the same value, so the year folder always matches
+  the timestamp.
+* The `Date` header only has whole seconds, so the four fraction digits are normally
+  `0000`. Microsoft Graph can deliver fractions; those are kept.
+* The path is fixed when the file is written. Changing the time zone or the layout later
+  does not move existing files: reads always use `StoragePath`, never a recomputed path.
+
+[[sanitizing]]
+=== Sanitizing the correspondent and subject
+
+Sender, recipients and subject come from the message, so an attacker controls them. The
+rules apply to both segments, in this order, and give the same result on Windows, Linux
+and macOS (`TargetPathEvaluatorService.SanitizeSegment`):
+
+. Lone surrogates become `_`; valid surrogate pairs (emoji) are kept.
+. Tabs and line breaks become a space. Other control characters and
+  `< > : " / \ | ? *` become `_`.
+. Unicode normalization to NFC; runs of spaces collapse to one.
+. Leading spaces, trailing spaces and trailing dots are trimmed (Windows drops trailing
+  dots silently).
+. Empty, `.` or `..`: the fallback is used.
+. If the name before the first dot is a Windows device name (`CON`, `PRN`, `AUX`, `NUL`,
+  `COM1`-`COM9`, `LPT1`-`LPT9`, case-insensitive), it gets a `_` prefix.
+. Truncation on whole text elements (never inside a surrogate pair or combining
+  sequence), within both the character and the UTF-8 byte limit; trailing spaces and dots
+  are trimmed again.
+
+The correspondent is lower-cased before sanitizing. After sanitizing,
+`RawMessagePathResolver.GetAbsolutePath` still refuses any path outside `BasePath`.
+
+=== Path length
+
+The relative path is at most 4 + 1 + 100 + 1 + 100 + 1 + 18 + 1 + 150 + 2 + 10 + 4 characters
+(with `MaxSubjectLength` 150 and a collision suffix); with the default of 80 it stays
+below 330. A long `BasePath` on Windows can push the absolute path past 260 characters;
+.NET handles long paths when the Windows setting `LongPathsEnabled` is on. OneDrive
+accepts up to 400 characters.
+
+[[collisions]]
+=== Collisions
+
+Two emails can evaluate to the same path: the same message archived from two folders (one
+row per folder), two messages from one sender in the same second with the same subject, or
+names that differ only in case on Windows and macOS.
+
+* The file is written to `{path}.tmp` and moved into place with
+  `File.Move(temp, target, overwrite: false)`.
+* If the target exists, the email id is appended:
+  `202612090900000000_Re_ Offer_ Q1_2027___4711.eml` (`__`, then the id). That name is
+  unique to the email, so it may replace a leftover of an earlier attempt for the same
+  email.
+* The path finally used is written to `RawMessage.StoragePath`. `PersistAsync` runs before
+  the row is saved, so the row always records the real file.
+* The no-overwrite move is atomic on one volume, so concurrent syncs are safe.
+* `id`-layout names are unique per email and are overwritten as before.
+
+== Configuration
+
+[source,json]
+----
+"RawMessages": {
+  "Storage": "filesystem",
+  "FileSystem": {
+    "BasePath": "C:\\l2\\OneDrive\\mails",
+    "Layout": "date-sender",
+    "MaxSubjectLength": 80
+  }
+}
+----
+
+[cols="1,1,3",options="header"]
+|===
+| Setting | Default | Meaning
+
+| `Layout`
+| `date-sender`
+| `date-sender`: the layout in this spec. `id`: `NN/NN/{id}.eml.gz`, gzip. Any other value
+counts as `date-sender`. Only new files follow the setting.
+
+| `MaxSubjectLength`
+| `80`
+| Maximum subject characters in a file name, clamped to 20-150.
+|===
+
+`ShardDepth` only applies to the `id` layout. Both settings are in `appsettings.json` and
+`doc/Setup.md`.
+
+== Implementation
+
+=== Path evaluation
+
+`TargetPathEvaluatorService` (singleton) takes a mail and returns its relative path:
+
+* `EvaluateTargetPath(ArchivedEmail mail)` - the path for the configured layout; the account
+  folder comes from `mail.MailAccount`.
+* `EvaluateTargetPath(ArchivedEmail mail, string? accountAddress, bool disambiguate)` - with
+  the account address given separately (the archive flow only sets `MailAccountId`).
+* `EvaluateTargetPath(ArchivedEmail mail, bool disambiguate)` - with the `__{id}` suffix.
+* `AppendIdSuffix(path, id)`, `SelectCorrespondent(mail)`, `SanitizeSegment(...)`,
+  `IsDateSenderFileName(name)` - static helpers, unit tested without a database.
+
+`IRawMessageStore.CreateRow` takes the `ArchivedEmail` instead of the id. Callers:
+`EmailCoreService` (IMAP sync, EML import), `MailImporter`, `GraphMailArchiver`.
+
+=== Writing and reading
+
+* `FileSystemRawMessageStore.WriteFileAsync` writes through a `.tmp` file and applies the
+  <<collisions,collision rule>>. It is shared by the store and the migrator.
+* `RawMessageCodec.EncodeForFile` / `DecodeFromFile`: `.eml.gz` is gzip, anything else is
+  plain. Reads, verification and migration use the extension of the recorded path.
+* A row without a recorded path falls back to the id-derived path only in the `id` layout;
+  a readable name cannot be derived and is reported as missing.
+
+=== Deleting
+
+The metadata rows go with the emails through the cascade, and a readable name cannot be
+derived from the id afterwards. So deletion became two steps:
+
+. `CollectFilesAsync(emailIds)` reads `(EmailId, StoragePath)` *before* the rows are
+  deleted.
+. `DeleteAsync(files)` removes the files *after* the deletion is committed. Emails that
+  still exist are skipped, so a failed or rolled-back deletion never loses an original.
+  An entry without a path tries the id-derived path. Directories left empty are removed up
+  to (never including) `BasePath`; read-only flags on empty directories (OneDrive) are
+  cleared first.
+
+Call sites: `EmailsController` (single and bulk delete), `MailAccountsController`,
+`EmailCoreService` (retention), `EmailDeletionService` (id and filter jobs),
+`MailAccountDeletionService`.
+
+=== Orphan cleanup
+
+`RawMessageOrphanCollector` walks `BasePath` and only considers files it could have
+written: `{id}.eml.gz` and `{18 digits}_{subject}.eml`, each optionally with `.tmp`.
+Anything else in the folder is never touched.
+
+* A file is referenced when a filesystem row records exactly its relative path. An
+  `{id}.eml.gz` file is also referenced by a row of that email without a recorded path.
+* A `.tmp` file past the grace period is an interrupted write and is always removed.
+* Migration `20261208234705_AddRawMessageStoragePathIndex` adds the partial index
+  `ix_rawmessages_storagepath` for the path lookup.
+
+=== Relayout of existing files
+
+----
+dotnet MailArchiver.dll --relayout-raw-files [--batch 200] [--dry-run]
+----
+
+`RawMessageStorageMigrator.RelayoutAsync` selects filesystem rows whose path ends in
+`.eml.gz` (or is empty) and, per file: reads and verifies against the checksum, writes the
+new plain file (collision rule), records the new path, and deletes the old file only after
+the batch is saved. A crash leaves every message readable; at worst an extra copy remains
+for the orphan cleanup. Batches are paged by email id. The command refuses to run when the
+layout is `id`.
+
+`--migrate-raw-storage --to filesystem` writes in the configured layout; `--to postgres`
+reads both plain and gzip files and stores gzip in the database.
+
+NOTE: CLI commands run before the startup migrations. The relayout does not need the new
+index; it is created on the next regular start.
+
+== Security and privacy
+
+* File names show sender addresses and subjects. Anyone who can list the folder sees them
+  without opening a file: synced folders (OneDrive, other devices, sharing links), search
+  indexing and backups. `doc/RawMessages.md` says so.
+* Sanitizing plus the `GetAbsolutePath` guard keep a crafted sender or subject
+  (`../../x`, `C:\x`, device names) inside `BasePath`; covered by unit tests.
+* Checksum verification on read (`VerifyChecksumOnRead`) applies to plain files as well.
+  Plain files are easier to edit by hand than gzip files; an edited file fails the check
+  and is not served.
+
+== Tests
+
+Unit (`tests/MailArchiver.Tests/Shared/TargetPathEvaluatorServiceTests.cs`): the example
+path, fractions, year, outgoing correspondent (To/Cc/Bcc), fallbacks, collision suffix,
+`id` layout, every sanitizing rule, NFC, lone surrogates, character and UTF-8 byte
+truncation, no split surrogate pair, traversal attempts, file name recognition.
+
+Integration against Postgres (`RawMessageDateSenderLayoutTests`, `RawMessageDeletionTests`,
+`EmailDeletionJobRawMessageTests`): plain write and read, tamper detection, collision with
+both files readable, orphan cleanup (unreferenced, foreign, stale `.tmp`, empty folders),
+migration Postgres to files and back, relayout with dry run, delete in both layouts,
+removal of empty and read-only folders, deletion jobs. The older id-layout tests run with
+`Layout = id`.
+
+Manually verified in the running app with `BasePath = C:\l2\OneDrive\mails`: EML import
+of an incoming and an outgoing mail, relayout of an existing `id` file, download of the
+original, deletion through the UI including removal of the emptied OneDrive folder.

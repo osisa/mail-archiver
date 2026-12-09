@@ -315,6 +315,13 @@ namespace MailArchiver.Services
                     }));
                 }
 
+                // Read the original file paths while the rows still exist; see
+                // IRawMessageStore.CollectFilesAsync.
+                var rawFiles = rawMessageStore != null
+                    ? await rawMessageStore.CollectFilesAsync(
+                        emailsToDelete.Select(e => e.Id).ToList(), combinedToken)
+                    : Array.Empty<RawMessageFileRef>();
+
                 context.ArchivedEmails.RemoveRange(emailsToDelete);
                 await context.SaveChangesAsync(combinedToken);
 
@@ -323,8 +330,7 @@ namespace MailArchiver.Services
                 {
                     try
                     {
-                        await rawMessageStore.DeleteAsync(
-                            emailsToDelete.Select(e => e.Id).ToList(), combinedToken);
+                        await rawMessageStore.DeleteAsync(rawFiles, combinedToken);
                     }
                     catch (Exception rawEx)
                     {
@@ -410,6 +416,12 @@ namespace MailArchiver.Services
 
                 if (rows.Count > 0)
                 {
+                    // Read the original file paths while the rows still exist; see
+                    // IRawMessageStore.CollectFilesAsync.
+                    var rawFiles = rawMessageStore != null
+                        ? await rawMessageStore.CollectFilesAsync(ids, combinedToken)
+                        : Array.Empty<RawMessageFileRef>();
+
                     // The test fixture runs the job inside its own transaction; nesting
                     // one would fail. Only own (and commit) a transaction when there is
                     // none, so the audit rows and the deletes stay atomic.
@@ -450,7 +462,7 @@ namespace MailArchiver.Services
                     {
                         try
                         {
-                            await rawMessageStore.DeleteAsync(ids, combinedToken);
+                            await rawMessageStore.DeleteAsync(rawFiles, combinedToken);
                         }
                         catch (Exception rawEx)
                         {

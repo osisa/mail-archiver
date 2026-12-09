@@ -35,8 +35,8 @@ namespace MailArchiver.Services.Shared
         private IRawMessageStore ActiveWriter =>
             _options.WritesToFileSystem ? _fileSystem : _postgres;
 
-        public RawMessage? CreateRow(int emailId, RawMessageCapture? capture)
-            => ActiveWriter.CreateRow(emailId, capture);
+        public RawMessage? CreateRow(ArchivedEmail email, RawMessageCapture? capture)
+            => ActiveWriter.CreateRow(email, capture);
 
         public Task PersistAsync(RawMessage row, RawMessageCapture? capture)
             => WriterFor(row).PersistAsync(row, capture);
@@ -60,12 +60,20 @@ namespace MailArchiver.Services.Shared
         }
 
         /// <summary>
+        /// Reads the file paths of the given emails. Always the filesystem store: it only finds
+        /// filesystem rows, so a Postgres-only archive gets entries without a path.
+        /// </summary>
+        public Task<IReadOnlyList<RawMessageFileRef>> CollectFilesAsync(
+            IReadOnlyCollection<int> emailIds, CancellationToken cancellationToken = default)
+            => _fileSystem.CollectFilesAsync(emailIds, cancellationToken);
+
+        /// <summary>
         /// Deletes the files of the given emails. Always the filesystem store: after the email
         /// rows are gone there is no storage type left to read, and asking for a file that does
         /// not exist is a no-op, so a Postgres-only archive is unaffected.
         /// </summary>
-        public Task DeleteAsync(IReadOnlyCollection<int> emailIds, CancellationToken cancellationToken = default)
-            => _fileSystem.DeleteAsync(emailIds, cancellationToken);
+        public Task DeleteAsync(IReadOnlyCollection<RawMessageFileRef> files, CancellationToken cancellationToken = default)
+            => _fileSystem.DeleteAsync(files, cancellationToken);
 
         private IRawMessageStore WriterFor(RawMessage row)
             => row.IsFileSystemBacked ? _fileSystem : _postgres;

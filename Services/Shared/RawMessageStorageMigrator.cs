@@ -19,8 +19,23 @@ namespace MailArchiver.Services.Shared
         /// </summary>
         public IReadOnlyList<int> FailedEmailIds { get; init; } = Array.Empty<int>();
 
+        /// <summary>
+        /// Files moved (or, in a dry run, to be moved) by a relayout run: old and new relative
+        /// path per email.
+        /// </summary>
+        public IReadOnlyList<RawMessageRelayoutMove> Moves { get; init; } = Array.Empty<RawMessageRelayoutMove>();
+
+        /// <summary>
+        /// Highest email id the run looked at; the next relayout batch starts after it. Zero
+        /// when nothing was selected.
+        /// </summary>
+        public int LastEmailId { get; init; }
+
         public bool Success => Failed == 0;
     }
+
+    /// <summary>One file of a relayout run: the email and its old and new relative path.</summary>
+    public sealed record RawMessageRelayoutMove(int EmailId, string From, string To);
 
     /// <summary>
     /// Moves stored original messages between the Postgres and filesystem backends.
@@ -41,17 +56,20 @@ namespace MailArchiver.Services.Shared
         private readonly MailArchiverDbContext _context;
         private readonly RawMessageOptions _options;
         private readonly RawMessagePathResolver _paths;
+        private readonly TargetPathEvaluatorService _targetPaths;
         private readonly ILogger<RawMessageStorageMigrator> _logger;
 
         public RawMessageStorageMigrator(
             MailArchiverDbContext context,
             IOptions<RawMessageOptions> options,
             RawMessagePathResolver paths,
-            ILogger<RawMessageStorageMigrator> logger)
+            ILogger<RawMessageStorageMigrator> logger,
+            TargetPathEvaluatorService? targetPaths = null)
         {
             _context = context;
             _options = options.Value;
             _paths = paths;
+            _targetPaths = targetPaths ?? new TargetPathEvaluatorService(_options, paths);
             _logger = logger;
         }
 
@@ -85,6 +103,12 @@ namespace MailArchiver.Services.Shared
             {
                 var excluded = excludeEmailIds.ToList();
                 query = query.Where(r => !excluded.Contains(r.ArchivedEmailId));
+            }
+
+            if (target == RawMessageStorage.FileSystem)
+            {
+                // The file is named after the email (account, sender, date, subject).
+                query = query.Include(r => r.ArchivedEmail).ThenInclude(e => e.MailAccount);
             }
 
             var candidates = await query
@@ -143,6 +167,121 @@ namespace MailArchiver.Services.Shared
         }
 
         /// <summary>
+        /// Moves files of the id layout (<c>ab/cd/{id}.eml.gz</c>) to the date-sender layout,
+        /// up to <paramref name="batchSize"/> emails with an id above
+        /// <paramref name="afterEmailId"/>.
+        /// <para>
+        /// Per file: read and verify against the recorded checksum, write the new uncompressed
+        /// file, record the new path, and only after the batch is saved delete the old file. A
+        /// crash at any point leaves every message readable; at worst an extra copy remains,
+        /// which the orphan cleanup removes. A message that fails verification stays where it is
+        /// and is reported.
+        /// </para>
+        /// <para>
+        /// With <paramref name="dryRun"/> nothing is written; <see cref="RawMessageMigrationResult.Moves"/>
+        /// lists what would happen. Callers loop with
+        /// <see cref="RawMessageMigrationResult.LastEmailId"/> until nothing is selected.
+        /// </para>
+        /// </summary>
+        public async Task<RawMessageMigrationResult> RelayoutAsync(
+            int batchSize = 200,
+            bool dryRun = false,
+            int afterEmailId = 0,
+            CancellationToken cancellationToken = default)
+        {
+            if (_targetPaths.Layout != RawMessageFileLayout.DateSender)
+            {
+                return new RawMessageMigrationResult(0, 0, 0, new[]
+                {
+                    "RawMessages:FileSystem:Layout is not date-sender; there is nothing to relayout to."
+                });
+            }
+
+            var candidates = await _context.RawMessages
+                .Include(r => r.ArchivedEmail).ThenInclude(e => e.MailAccount)
+                .Where(r => r.StorageType == RawMessageStorage.FileSystem
+                    && r.ArchivedEmailId > afterEmailId
+                    && (r.StoragePath == null || r.StoragePath == "" || r.StoragePath.EndsWith(".eml.gz")))
+                .OrderBy(r => r.ArchivedEmailId)
+                .Take(batchSize)
+                .ToListAsync(cancellationToken);
+
+            var moved = 0;
+            var failed = 0;
+            var errors = new List<string>();
+            var failedEmailIds = new List<int>();
+            var moves = new List<RawMessageRelayoutMove>();
+            var filesToDelete = new List<string>();
+
+            foreach (var row in candidates)
+            {
+                var oldRelative = string.IsNullOrEmpty(row.StoragePath)
+                    ? _paths.GetRelativePath(row.ArchivedEmailId)
+                    : row.StoragePath;
+
+                try
+                {
+                    var oldAbsolute = _paths.GetAbsolutePath(oldRelative);
+                    if (!File.Exists(oldAbsolute))
+                    {
+                        throw new FileNotFoundException($"the message file is missing at {oldAbsolute}", oldAbsolute);
+                    }
+
+                    var bytes = RawMessageCodec.DecodeFromFile(
+                        await File.ReadAllBytesAsync(oldAbsolute, cancellationToken), oldAbsolute, row.Size);
+                    var actual = RawMessageCodec.ComputeSha256(bytes);
+                    if (!string.Equals(actual, row.Sha256, StringComparison.Ordinal))
+                    {
+                        throw new RawMessageIntegrityException(row.ArchivedEmailId, row.Sha256, actual);
+                    }
+
+                    var newRelative = _targetPaths.EvaluateTargetPath(row.ArchivedEmail);
+                    if (!dryRun)
+                    {
+                        newRelative = await FileSystemRawMessageStore.WriteFileAsync(
+                            _paths, newRelative, row.ArchivedEmailId, bytes, cancellationToken);
+                        row.StoragePath = newRelative;
+                        filesToDelete.Add(oldAbsolute);
+                    }
+
+                    moves.Add(new RawMessageRelayoutMove(row.ArchivedEmailId, oldRelative, newRelative));
+                    moved++;
+                }
+                catch (Exception ex) when (ex is RawMessageIntegrityException or IOException
+                    or UnauthorizedAccessException or InvalidDataException or InvalidOperationException)
+                {
+                    failed++;
+                    failedEmailIds.Add(row.ArchivedEmailId);
+                    errors.Add($"Email {row.ArchivedEmailId}: {ex.Message}");
+                    _logger.LogError(ex, "Relayout of the original message of email {EmailId} failed", row.ArchivedEmailId);
+                }
+            }
+
+            if (!dryRun && moved > 0)
+            {
+                await _context.SaveChangesAsync(cancellationToken);
+
+                // Only now does the database point at the new files.
+                foreach (var path in filesToDelete)
+                {
+                    DeleteFiles(new[] { path });
+                    FileSystemRawMessageStore.RemoveEmptyParents(_paths.BasePath, path);
+                }
+            }
+
+            _logger.LogInformation(
+                "Raw message relayout{DryRun}: {Moved} moved, {Failed} failed",
+                dryRun ? " (dry run)" : string.Empty, moved, failed);
+
+            return new RawMessageMigrationResult(moved, 0, failed, errors)
+            {
+                FailedEmailIds = failedEmailIds,
+                Moves = moves,
+                LastEmailId = candidates.Count > 0 ? candidates[^1].ArchivedEmailId : 0
+            };
+        }
+
+        /// <summary>
         /// Number of messages still stored on a backend, i.e. the work a migration would have
         /// to do.
         /// </summary>
@@ -163,17 +302,8 @@ namespace MailArchiver.Services.Shared
                 throw new RawMessageIntegrityException(row.ArchivedEmailId, row.Sha256, actual);
             }
 
-            var relative = _paths.GetRelativePath(row.ArchivedEmailId);
-            var absolute = _paths.GetAbsolutePath(relative);
-            var directory = Path.GetDirectoryName(absolute);
-            if (!string.IsNullOrEmpty(directory))
-            {
-                Directory.CreateDirectory(directory);
-            }
-
-            var temp = absolute + ".tmp";
-            await File.WriteAllBytesAsync(temp, RawMessageCodec.Compress(bytes), cancellationToken);
-            File.Move(temp, absolute, overwrite: true);
+            var relative = await FileSystemRawMessageStore.WriteFileAsync(
+                _paths, _targetPaths.EvaluateTargetPath(row.ArchivedEmail), row.ArchivedEmailId, bytes, cancellationToken);
 
             // The column is cleared in the same save that flips the backend, so there is no
             // window in which the bytes exist nowhere.
@@ -196,8 +326,8 @@ namespace MailArchiver.Services.Shared
                     $"the message file is missing at {absolute}", absolute);
             }
 
-            var compressed = await File.ReadAllBytesAsync(absolute, cancellationToken);
-            var bytes = RawMessageCodec.Decompress(compressed, row.Size);
+            var fileContent = await File.ReadAllBytesAsync(absolute, cancellationToken);
+            var bytes = RawMessageCodec.DecodeFromFile(fileContent, absolute, row.Size);
 
             var actual = RawMessageCodec.ComputeSha256(bytes);
             if (!string.Equals(actual, row.Sha256, StringComparison.Ordinal))
@@ -205,7 +335,8 @@ namespace MailArchiver.Services.Shared
                 throw new RawMessageIntegrityException(row.ArchivedEmailId, row.Sha256, actual);
             }
 
-            row.Content = compressed;
+            // The database always keeps the bytes gzip-compressed.
+            row.Content = RawMessageCodec.IsCompressedPath(absolute) ? fileContent : RawMessageCodec.Compress(bytes);
             row.StorageType = RawMessageStorage.Postgres;
             row.StoragePath = null;
 
@@ -226,7 +357,7 @@ namespace MailArchiver.Services.Shared
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
                     _logger.LogWarning(ex,
-                        "Moved raw message into the database but could not delete {Path}", path);
+                        "Could not delete the old original message file {Path}; the orphan cleanup will retry", path);
                 }
             }
         }

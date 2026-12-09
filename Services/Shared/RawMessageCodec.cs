@@ -56,6 +56,22 @@ namespace MailArchiver.Services.Shared
         }
 
         /// <summary>
+        /// Whether a message file is gzip-compressed. The extension decides: the id layout
+        /// writes <c>.eml.gz</c>, the date-sender layout plain <c>.eml</c>, and both kinds can
+        /// live side by side in one archive.
+        /// </summary>
+        public static bool IsCompressedPath(string? path)
+            => path != null && path.EndsWith(".gz", StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>Bytes to write to the file at <paramref name="path"/> for a message.</summary>
+        public static byte[] EncodeForFile(byte[] message, string path)
+            => IsCompressedPath(path) ? Compress(message) : message;
+
+        /// <summary>Message bytes read back from the file at <paramref name="path"/>.</summary>
+        public static byte[] DecodeFromFile(byte[] fileContent, string path, long expectedSize = 0)
+            => IsCompressedPath(path) ? Decompress(fileContent, expectedSize) : fileContent;
+
+        /// <summary>
         /// Whether the capture is to be stored at all: storage enabled, something captured, and
         /// within the configured size limit. Shared so both backends agree on what is skipped.
         /// </summary>

@@ -96,6 +96,30 @@ namespace MailArchiver.Models
             string.Equals(value, FileSystem, StringComparison.OrdinalIgnoreCase) ? FileSystem : Postgres;
     }
 
+    /// <summary>Values of <see cref="RawMessageFileSystemOptions.Layout"/>.</summary>
+    public static class RawMessageFileLayout
+    {
+        /// <summary><c>ab/cd/{id}.eml.gz</c>: path derived from the email id, gzip-compressed.</summary>
+        public const string Id = "id";
+
+        /// <summary>
+        /// <c>{year}/{correspondent}/{yyyyMMddHHmmssffff}_{subject}.eml</c>: readable names,
+        /// uncompressed.
+        /// </summary>
+        public const string DateSender = "date-sender";
+
+        /// <summary>Canonical form of a layout name; anything but <see cref="Id"/> is date-sender.</summary>
+        public static string Normalize(string? value) =>
+            string.Equals(value?.Trim(), Id, StringComparison.OrdinalIgnoreCase) ? Id : DateSender;
+    }
+
+    /// <summary>
+    /// A stored message file to remove: the email it belonged to and the relative path recorded
+    /// on its row. <see cref="StoragePath"/> is null when no filesystem row was found; the store
+    /// then tries the path the id layout derives from the email id.
+    /// </summary>
+    public sealed record RawMessageFileRef(int EmailId, string? StoragePath);
+
     /// <summary>The original bytes of a message, handed from the fetch to the archiving step.</summary>
     public sealed record RawMessageCapture(byte[] Bytes, string Source);
 }

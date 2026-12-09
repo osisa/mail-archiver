@@ -11,6 +11,7 @@ Some work does not belong in the web UI: importing an existing archive from the 
 | `--import-mbox` | Import an MBox file from a mounted directory |
 | `--import-eml` | Import a ZIP archive of EML files from a mounted directory |
 | `--migrate-raw-storage` | Move stored original messages between the database and the filesystem |
+| `--relayout-raw-files` | Rename stored original message files from the `id` layout to the readable `date-sender` layout |
 
 All commands are handled before the web pipeline starts and exit when they are done, so they are safe to run with `docker compose exec` while the archive is running.
 
@@ -20,7 +21,7 @@ The import commands are **CLI-only** – there is no web endpoint for browsing o
 
 A **path whitelist** (`LocalImport:AllowedPaths`) controls which directories the importer can read from. Files outside these paths are rejected.
 
-`--migrate-raw-storage` is not subject to that whitelist: it reads only the message files that the archive itself wrote under `RawMessages:FileSystem:BasePath`.
+`--migrate-raw-storage` and `--relayout-raw-files` are not subject to that whitelist: they read only the message files that the archive itself wrote under `RawMessages:FileSystem:BasePath`.
 
 ## 🛠️ Setup
 
@@ -171,6 +172,7 @@ Add more paths by incrementing the index (`__2`, `__3`, etc.).
 | `--import-mbox` | MBox file | `.mbox`, `.mbx` | ❌ (always bulk) | ✅ |
 | `--import-eml` | ZIP archive of EMLs | `.zip` | ❌ (ZIP required) | ✅ |
 | `--migrate-raw-storage` | Stored original messages | — | — | ✅ |
+| `--relayout-raw-files` | Stored original message files | — | — | ✅ |
 
 *Single `.eml` files are not directly supported. Use `zip` to wrap them, or import via the [web upload](Import-EML-MBox.md).*
 
@@ -218,6 +220,37 @@ Done: 442 moved, 1 failed.
 Reads always follow the backend recorded on each message, not the configured setting, so a download keeps working during and after a migration. Changing `RawMessages:Storage` only affects newly archived mail — run this command to move what is already stored.
 
 > **Backup:** with the filesystem backend the message files live outside the database. Back up `RawMessages:FileSystem:BasePath` together with the database dump; a restore without the files leaves originals that cannot be served.
+
+### Renaming Stored Original Message Files
+
+With `RawMessages:FileSystem:Layout=date-sender` (the default) new files get readable names, `{year}/{account}/{correspondent}/{yyyyMMddHHmmssffff}_{subject}.eml`. Files written earlier in the `id` layout (`{xx}/{yy}/{id}.eml.gz`) keep their names until this command renames them; see [File layout](RawMessages.md#file-layout).
+
+```bash
+# show what would be renamed, change nothing
+docker compose exec mailarchiver dotnet MailArchiver.dll --relayout-raw-files --dry-run
+
+# rename
+docker compose exec mailarchiver dotnet MailArchiver.dll --relayout-raw-files
+```
+
+| Argument | Default | Description |
+|----------|---------|-------------|
+| `--dry-run` | off | List old and new paths without writing anything. |
+| `--batch` | `200` | Files per database transaction. |
+
+**What it guarantees:**
+
+- Each file is verified against the checksum recorded at archive time before it is copied. A file that fails stays where it is and is reported.
+- Per file: write the new (uncompressed) file, record its path, and delete the old file only after the database transaction has committed. An interrupted run leaves every message readable; at worst an extra copy remains, which the orphan cleanup removes after its grace period.
+- Folders left empty are removed.
+- The command refuses to run (exit code `1`) when `Layout` is `id`. The exit code is also `1` if any file failed, `0` otherwise.
+
+**Example output:**
+
+```text
+moved 1: 01/00/1.eml.gz -> 2026/archive@example.org/alice@example.com/202612090800000000_Quarterly report.eml
+Done: 1 moved, 0 failed.
+```
 
 ## ❓ FAQ
 

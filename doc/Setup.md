@@ -73,6 +73,8 @@ services:
       - RawMessages__MaxMessageSizeMb=50
       - RawMessages__IncludeGraph=true
       - RawMessages__FileSystem__BasePath=RawMessages
+      - RawMessages__FileSystem__Layout=date-sender
+      - RawMessages__FileSystem__MaxSubjectLength=80
       - RawMessages__FileSystem__ShardDepth=2
       - RawMessages__FileSystem__VerifyChecksumOnRead=true
       - RawMessages__FileSystem__OrphanCleanupStartupDelaySeconds=300
@@ -329,7 +331,9 @@ complete original is stored as well.
 | `RawMessages__MaxMessageSizeMb` | `50` | Larger messages are archived without their original. `0` = no limit. |
 | `RawMessages__IncludeGraph` | `true` | Also store originals for Microsoft 365 (Graph) accounts. |
 | `RawMessages__FileSystem__BasePath` | `RawMessages` | Directory for the message files. Must point at a mounted volume in Docker. |
-| `RawMessages__FileSystem__ShardDepth` | `2` | Directory levels the email id is spread over. |
+| `RawMessages__FileSystem__Layout` | `date-sender` | File names: `date-sender` = `{year}/{account}/{sender}/{yyyyMMddHHmmssffff}_{subject}.eml` (plain, readable; outgoing mail is filed under the first recipient), `id` = `{xx}/{yy}/{id}.eml.gz` (gzip). Only new files follow the setting. See [File layout](RawMessages.md#file-layout). |
+| `RawMessages__FileSystem__MaxSubjectLength` | `80` | Maximum subject characters in a `date-sender` file name (20-150). |
+| `RawMessages__FileSystem__ShardDepth` | `2` | Directory levels the email id is spread over (`id` layout only). |
 | `RawMessages__FileSystem__VerifyChecksumOnRead` | `true` | Verify the SHA-256 on every download. |
 | `RawMessages__FileSystem__OrphanCleanupEnabled` | `true` | Remove message files that no email refers to. |
 | `RawMessages__FileSystem__OrphanCleanupIntervalHours` | `24` | How often that sweep runs. |

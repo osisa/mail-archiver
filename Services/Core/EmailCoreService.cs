@@ -2108,7 +2108,7 @@ namespace MailArchiver.Services.Core
 
                     // The row is in place, so the id exists; a filesystem-backed original is
                     // written now and its metadata row added in a second save.
-                    var storedRaw = _rawMessageStore.CreateRow(archivedEmail.Id, rawMessage);
+                    var storedRaw = _rawMessageStore.CreateRow(archivedEmail, rawMessage);
                     if (storedRaw != null)
                     {
                         archivedEmail.RawMessage = storedRaw;
@@ -2553,6 +2553,12 @@ namespace MailArchiver.Services.Core
 
                     try
                     {
+                        // Read the original file paths while the rows still exist: they go
+                        // with the emails through the cascade.
+                        var rawFiles = _rawMessageStore != null
+                            ? await _rawMessageStore.CollectFilesAsync(batchIds)
+                            : Array.Empty<RawMessageFileRef>();
+
                         // Delete attachments first (cascade delete should handle this, but being explicit)
                         var attachmentsDeleted = await _context.EmailAttachments
                             .Where(a => batchIds.Contains(a.ArchivedEmailId))
@@ -2576,7 +2582,7 @@ namespace MailArchiver.Services.Core
                         {
                             try
                             {
-                                await _rawMessageStore!.DeleteAsync(batchIds);
+                                await _rawMessageStore!.DeleteAsync(rawFiles);
                             }
                             catch (Exception rawEx)
                             {

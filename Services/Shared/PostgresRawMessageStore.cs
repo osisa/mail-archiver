@@ -22,7 +22,7 @@ namespace MailArchiver.Services.Shared
 
         public string StorageType => RawMessageStorage.Postgres;
 
-        public RawMessage? CreateRow(int emailId, RawMessageCapture? capture)
+        public RawMessage? CreateRow(ArchivedEmail email, RawMessageCapture? capture)
             => RawMessageCodec.Create(capture, _options);
 
         /// <summary>Nothing to do: the bytes travel inside the row.</summary>
@@ -78,7 +78,11 @@ namespace MailArchiver.Services.Shared
         /// Nothing to do. The bytes live inside the row, and the row goes with the email through
         /// the foreign key cascade.
         /// </summary>
-        public Task DeleteAsync(IReadOnlyCollection<int> emailIds, CancellationToken cancellationToken = default)
+        public Task<IReadOnlyList<RawMessageFileRef>> CollectFilesAsync(
+            IReadOnlyCollection<int> emailIds, CancellationToken cancellationToken = default)
+            => Task.FromResult<IReadOnlyList<RawMessageFileRef>>(Array.Empty<RawMessageFileRef>());
+
+        public Task DeleteAsync(IReadOnlyCollection<RawMessageFileRef> files, CancellationToken cancellationToken = default)
             => Task.CompletedTask;
     }
 }

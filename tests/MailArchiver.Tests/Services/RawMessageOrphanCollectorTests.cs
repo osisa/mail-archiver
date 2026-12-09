@@ -50,6 +50,9 @@ public class RawMessageOrphanCollectorTests : IDisposable
         FileSystem = new RawMessageFileSystemOptions
         {
             BasePath = _basePath,
+            // These tests cover the id layout (ab/cd/{id}.eml.gz); the date-sender layout has
+            // its own tests in RawMessageDateSenderLayoutTests.
+            Layout = RawMessageFileLayout.Id,
             ShardDepth = 2,
             VerifyChecksumOnRead = true
         }
@@ -134,7 +137,7 @@ public class RawMessageOrphanCollectorTests : IDisposable
         var capture = new RawMessageCapture(SampleMessage("keep"), RawMessageSource.Imap);
         var store = new FileSystemRawMessageStore(
             ctx, Options.Create(options), resolver, NullLogger<FileSystemRawMessageStore>.Instance);
-        var row = store.CreateRow(email.Id, capture);
+        var row = store.CreateRow(email, capture);
         await store.PersistAsync(row!, capture);
         email.RawMessage = row;
         await ctx.SaveChangesAsync();

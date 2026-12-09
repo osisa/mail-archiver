@@ -49,6 +49,9 @@ public class RawMessageStorageBackendTests : IDisposable
         FileSystem = new RawMessageFileSystemOptions
         {
             BasePath = _basePath,
+            // These tests cover the id layout (ab/cd/{id}.eml.gz); the date-sender layout has
+            // its own tests in RawMessageDateSenderLayoutTests.
+            Layout = RawMessageFileLayout.Id,
             ShardDepth = 2,
             VerifyChecksumOnRead = true
         }
@@ -135,7 +138,7 @@ public class RawMessageStorageBackendTests : IDisposable
             ctx, Options.Create(options), Resolver(options), NullLogger<FileSystemRawMessageStore>.Instance);
 
         var capture = new RawMessageCapture(SampleMessage(), RawMessageSource.Imap);
-        var row = store.CreateRow(email.Id, capture);
+        var row = store.CreateRow(email, capture);
 
         Assert.NotNull(row);
         Assert.Null(row!.Content);
@@ -175,7 +178,7 @@ public class RawMessageStorageBackendTests : IDisposable
             ctx, Options.Create(options), resolver, NullLogger<FileSystemRawMessageStore>.Instance);
 
         var capture = new RawMessageCapture(SampleMessage("original"), RawMessageSource.Imap);
-        var row = store.CreateRow(email.Id, capture)!;
+        var row = store.CreateRow(email, capture)!;
         await store.PersistAsync(row, capture);
         email.RawMessage = row;
         await ctx.SaveChangesAsync();
@@ -211,7 +214,7 @@ public class RawMessageStorageBackendTests : IDisposable
             ctx, Options.Create(options), resolver, NullLogger<FileSystemRawMessageStore>.Instance);
 
         var capture = new RawMessageCapture(SampleMessage(), RawMessageSource.Imap);
-        var row = store.CreateRow(email.Id, capture)!;
+        var row = store.CreateRow(email, capture)!;
         await store.PersistAsync(row, capture);
         email.RawMessage = row;
         await ctx.SaveChangesAsync();
@@ -247,7 +250,7 @@ public class RawMessageStorageBackendTests : IDisposable
         await ctx.SaveChangesAsync();
 
         var legacyCapture = new RawMessageCapture(SampleMessage("legacy"), RawMessageSource.EmlFile);
-        legacyEmail.RawMessage = postgres.CreateRow(legacyEmail.Id, legacyCapture);
+        legacyEmail.RawMessage = postgres.CreateRow(legacyEmail, legacyCapture);
         await ctx.SaveChangesAsync();
 
         // A filesystem row written after switching the backend.
@@ -256,7 +259,7 @@ public class RawMessageStorageBackendTests : IDisposable
         await ctx.SaveChangesAsync();
 
         var fsCapture = new RawMessageCapture(SampleMessage("fs"), RawMessageSource.Imap);
-        var fsRow = fileSystem.CreateRow(fsEmail.Id, fsCapture)!;
+        var fsRow = fileSystem.CreateRow(fsEmail, fsCapture)!;
         await fileSystem.PersistAsync(fsRow, fsCapture);
         fsEmail.RawMessage = fsRow;
         await ctx.SaveChangesAsync();
@@ -347,7 +350,7 @@ public class RawMessageStorageBackendTests : IDisposable
         await ctx.SaveChangesAsync();
 
         var capture = new RawMessageCapture(SampleMessage("good"), RawMessageSource.Imap);
-        var row = fileSystem.CreateRow(email.Id, capture)!;
+        var row = fileSystem.CreateRow(email, capture)!;
         await fileSystem.PersistAsync(row, capture);
         email.RawMessage = row;
         await ctx.SaveChangesAsync();
@@ -397,7 +400,7 @@ public class RawMessageStorageBackendTests : IDisposable
             await ctx.SaveChangesAsync();
 
             var capture = new RawMessageCapture(SampleMessage(marker), RawMessageSource.Imap);
-            var row = fileSystem.CreateRow(email.Id, capture)!;
+            var row = fileSystem.CreateRow(email, capture)!;
             await fileSystem.PersistAsync(row, capture);
             email.RawMessage = row;
             await ctx.SaveChangesAsync();
